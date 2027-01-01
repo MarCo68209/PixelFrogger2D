@@ -1,0 +1,283 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Pixel Frogger</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 14px;
+    background: #0b0b0b; font-family: "Courier New", monospace; color: #cfcfcf;
+  }
+  h1 { font-size: 18px; letter-spacing: 4px; color: #7CFC00; margin: 8px 0 0; text-transform: uppercase; }
+  #hud { display: flex; gap: 28px; font-size: 15px; letter-spacing: 2px; }
+  #hud b { color: #ffd23f; }
+  canvas { border: 3px solid #333; image-rendering: pixelated; background: #000; }
+  #info { font-size: 12px; color: #888; letter-spacing: 1px; }
+  #msg { position: absolute; font-size: 22px; letter-spacing: 3px; color: #7CFC00;
+         background: rgba(0,0,0,.75); padding: 18px 26px; border: 2px solid #7CFC00;
+         text-align: center; display: none; white-space: pre-line; }
+  #wrap { position: relative; }
+</style>
+</head>
+<body>
+<h1>Pixel Frogger</h1>
+<div id="hud">
+  <span>Punkte: <b id="score">0</b></span>
+  <span>Leben: <b id="lives">♥♥♥</b></span>
+  <span>Ziele: <b id="goals">0 / 3</b></span>
+</div>
+<div id="wrap">
+  <canvas id="game" width="560" height="560"></canvas>
+  <div id="msg"></div>
+</div>
+<div id="info">Pfeiltasten / WASD oder Display berühren: oben/unten/links/rechts vom Frosch tippen &nbsp;·&nbsp; R = Neustart</div>
+
+<script>
+(() => {
+  const COLS = 14, ROWS = 12, CELL = 40;
+  const cv = document.getElementById('game'), ctx = cv.getContext('2d');
+
+  // Rows (top to bottom): 0 = END bays, 1-5 = road lanes, 6..11 -> bottom grass = row 11 is grass.
+  // We'll use: row 0 = END, rows 1..5 = lanes 0..4, rows 6..10 = more road? Spec: 5 lanes + grass. Use rows 1..5 road, row 6..10 empty black shoulder? Keep 5 lanes + grass.
+  const ROAD_ROWS = [1,2,3,4,5];
+  const GRASS_ROW = 6;
+  // give vertical room: use ROWS=8 with CELL=70? Instead draw grid of COLS x 7 centered.
+  const GRID_ROWS = 7; // row 0 END, rows 1-5 road, row 6 grass
+  cv.height = GRID_ROWS * CELL; cv.width = COLS * CELL;
+
+  const LANES = [
+    { dir:  1, speed: 1.6, type: 'car',      color: '#ff4444', gap: 4 },
+    { dir: -1, speed: 2.2, type: 'truck',    color: '#ff9f1c', gap: 3 },
+    { dir:  1, speed: 3.4, type: 'racer',    color: '#4dd2ff', gap: 4 },
+    { dir: -1, speed: 1.2, type: 'bulldozer',color: '#ffe600', gap: 3 },
+    { dir:  1, speed: 2.6, type: 'car',      color: '#c875ff', gap: 4 },
+  ];
+
+  let frog, vehicles, score, lives, goals, state, waitTimer;
+
+  function reset(full) {
+    if (full) { score = 0; lives = 3; goals = new Set(); }
+    frog = { x: Math.floor(COLS/2), y: GRASS_ROW, alive: true, hop: 0, dirY: -1 };
+    vehicles = [];
+    LANES.forEach((L, i) => {
+      const n = L.gap;
+      for (let k = 0; k < n; k++) {
+        const len = L.type === 'truck' ? 2 : L.type === 'bulldozer' ? 2 : 1;
+        vehicles.push({ lane: i, cell: k * (COLS / n) + Math.random()*1.2, len, wob: Math.random()*6.28 });
+      }
+    });
+    waitTimer = 0;
+    updateHud();
+  }
+
+  function updateHud() {
+    document.getElementById('score').textContent = score;
+    document.getElementById('lives').textContent = '♥'.repeat(lives);
+    document.getElementById('goals').textContent = goals.size + ' / 3';
+  }
+
+  function laneX(lane, cell) {
+    const L = LANES[lane];
+    return (L.dir === 1 ? cell % COLS : (cell % COLS) + 0);
+  }
+
+  function vehPositions() {
+    // returns list of {lane, x (float, cells), len}
+    return vehicles.map(v => {
+      const L = LANES[v.lane];
+      let x = (v.cell % COLS + COLS) % COLS;
+      return { lane: v.lane, x: L.dir === 1 ? x - v.len : x, len: v.len, L, v };
+    });
+  }
+
+  function collision() {
+    for (const p of vehPositions()) {
+      if (p.lane !== frog.y - 1) continue; // frog row 1..5 maps to lane frog.y-1
+      if (frog.x >= p.x && frog.x < p.x + p.len) return true;
+    }
+    return false;
+  }
+
+  function kill(msg) {
+    frog.alive = false; lives--; updateHud();
+    if (lives <= 0) { showMsg('GAME OVER\n' + msg + '\n\nR = Neustart'); state = 'over'; }
+    else { showMsg(msg + '\n\nNoch ' + lives + ' Leben'); waitTimer = 1.2; }
+  }
+
+  function move(d) {
+    if (!frog.alive || waitTimer > 0) return;
+    const nx = frog.x + (d === 'l' ? -1 : d === 'r' ? 1 : 0);
+    const ny = frog.y + (d === 'u' ? -1 : d === 'd' ? 1 : 0);
+    if (nx < 0 || nx >= COLS) return;
+    if (ny < 0 || ny > GRASS_ROW) return;
+    frog.x = nx; frog.y = ny; frog.hop = 1; frog.dirY = d === 'd' ? 1 : -1;
+    if (frog.y >= 1 && frog.y <= 5) { score += 100; updateHud(); } // 100 Punkte pro Ausweich-Sprung auf die Straße
+    if (frog.y === 0) reachGoal();
+  }
+
+  function reachGoal() {
+    if (goals.has(frog.x)) { kill('Bucht ist schon belegt!'); return; }
+    goals.add(frog.x); updateHud();
+    if (goals.size >= 3) { showMsg('GESCHAFFT!\nAlle 3 Ziele besetzt\nPunkte: ' + score + '\n\nR = Neustart'); state = 'won'; }
+    else { showMsg('Ziel besetzt!\nNoch ' + (3 - goals.size) + ' Ziele'); waitTimer = 1.2; }
+    frog.x = Math.floor(COLS/2); frog.y = GRASS_ROW;
+  }
+
+  function showMsg(t) {
+    const m = document.getElementById('msg');
+    m.textContent = t; m.style.display = 'block';
+    if (state === 'play') setTimeout(() => { if (state === 'play') m.style.display = 'none'; }, 1200);
+  }
+
+  function update(dt) {
+    if (waitTimer > 0) {
+      waitTimer -= dt;
+      if (waitTimer <= 0) {
+        document.getElementById('msg').style.display = 'none';
+        if (frog.alive) { frog.x = Math.floor(COLS/2); frog.y = GRASS_ROW; }
+        else { frog.alive = true; frog.x = Math.floor(COLS/2); frog.y = GRASS_ROW; }
+      }
+    }
+    if (state !== 'play') return;
+    for (const v of vehicles) {
+      v.cell += LANES[v.lane].dir * LANES[v.lane].speed * dt;
+      if (LANES[v.lane].dir === 1 && v.cell > COLS + 3) v.cell -= COLS + 3;
+      if (LANES[v.lane].dir === -1 && v.cell < -3) v.cell += COLS + 3;
+    }
+    if (frog.alive && waitTimer <= 0 && collision()) kill('Überrollt!');
+    frog.hop = Math.max(0, frog.hop - dt * 6);
+  }
+
+  // ---- drawing ----
+  function px(x, y, w, h, c) { ctx.fillStyle = c; ctx.fillRect(x, y, w, h); }
+
+  function drawBackground() {
+    px(0, 0, cv.width, cv.height, '#000');
+    // END row
+    px(0, 0, cv.width, CELL, '#111');
+    for (let c = 0; c < COLS; c++) {
+      ctx.fillStyle = goals.has(c) ? '#7CFC00' : '#333';
+      ctx.font = 'bold 16px "Courier New"'; ctx.textAlign = 'center';
+      ctx.fillText(goals.has(c) ? '★' : 'E', c*CELL + CELL/2, 26);
+    }
+    // road
+    px(0, CELL, cv.width, 5*CELL, '#555');
+    ctx.strokeStyle = '#999'; ctx.setLineDash([14, 12]); ctx.lineWidth = 2;
+    for (let r = 1; r <= 4; r++) {
+      ctx.beginPath(); ctx.moveTo(0, r*CELL); ctx.lineTo(cv.width, r*CELL); ctx.stroke();
+    }
+    ctx.setLineDash([]);
+    // grass
+    px(0, 6*CELL, cv.width, CELL, '#1a7a1a');
+    ctx.fillStyle = '#7CFC00'; ctx.font = 'bold 20px "Courier New"';
+    ctx.fillText('S T A R T', cv.width/2, 6*CELL + 28);
+  }
+
+  function drawVehicles() {
+    for (const p of vehPositions()) {
+      const y = (p.lane + 1) * CELL;
+      const x = p.x * CELL;
+      const w = p.len * CELL;
+      const c = p.L.color;
+      if (p.L.type === 'truck') {
+        px(x+4, y+6, w-8, 28, c);
+        px(x+4, y+6, w-8, 5, '#fff');
+        px(x+w-14, y+10, 10, 24, '#333');
+      } else if (p.L.type === 'racer') {
+        px(x+2, y+12, w-4, 16, c);
+        px(x+6, y+8, w-16, 6, c);
+        px(x+4, y+10, 8, 20, '#222');
+        px(x+w-12, y+10, 8, 20, '#222');
+      } else if (p.L.type === 'bulldozer') {
+        px(x+4, y+10, w-8, 20, c);
+        px(x+w-8, y+6, 8, 28, '#333');
+        px(x+2, y+24, w-4, 8, '#222');
+        px(x+8, y+2, 8, 8, '#333');
+      } else {
+        px(x+4, y+10, w-8, 20, c);
+        px(x+6, y+6, w-20, 6, c);
+        px(x+4, y+12, 8, 18, '#222');
+        px(x+w-12, y+12, 8, 18, '#222');
+      }
+      // headlights
+      px(x + (p.L.dir === 1 ? w-6 : 2), y+14, 4, 4, '#fff');
+    }
+  }
+
+  function drawFrog() {
+    if (!frog.alive && state !== 'over') return; // hidden briefly? keep simple: always draw when alive
+    const x = frog.x * CELL, y = frog.y * CELL;
+    const hop = frog.hop * 4;
+    px(x+12, y+8-hop, 16, 22, '#2ecc40');           // body
+    px(x+14, y+10-hop, 5, 8, '#1a7a1a');            // shading
+    px(x+22, y+14-hop, 5, 8, '#1a7a1a');
+    px(x+6,  y+4-hop, 6, 5, '#2ecc40');             // front legs
+    px(x+28, y+4-hop, 6, 5, '#2ecc40');
+    px(x+4,  y+30-hop, 6, 5, '#2ecc40');            // hind legs
+    px(x+30, y+30-hop, 6, 5, '#2ecc40');
+    px(x+14, y+12-hop, 4, 4, '#000');               // dot eyes
+    px(x+22, y+12-hop, 4, 4, '#000');
+  }
+
+  function render() {
+    drawBackground();
+    drawVehicles();
+    if (frog.alive || state === 'over') drawFrog();
+    if (state === 'over') { ctx.fillStyle = 'rgba(0,0,0,.5)'; ctx.fillRect(0,0,cv.width,cv.height); }
+  }
+
+  let last = performance.now();
+  function loop(t) {
+    const dt = Math.min(0.05, (t - last) / 1000); last = t;
+    update(dt); render();
+    requestAnimationFrame(loop);
+  }
+
+  const KEYS = { ArrowUp:'u', ArrowDown:'d', ArrowLeft:'l', ArrowRight:'r',
+                 w:'u', s:'d', a:'l', d:'r' };
+  // Touch/Click-Steuerung: Richtung relativ zur Position des Frosch auf dem Display
+  function touchMove(clientX, clientY) {
+    const r = cv.getBoundingClientRect();
+    const tx = (clientX - r.left) * (cv.width / r.width);
+    const ty = (clientY - r.top) * (cv.height / r.height);
+    const fx = frog.x * CELL + CELL / 2;
+    const fy = frog.y * CELL + CELL / 2;
+    const dx = tx - fx, dy = ty - fy;
+    if (Math.abs(dy) >= Math.abs(dx)) move(dy < 0 ? 'u' : 'd');
+    else move(dx < 0 ? 'l' : 'r');
+  }
+  function restartGame() {
+    document.getElementById('msg').style.display = 'none';
+    state = 'play'; reset(true);
+  }
+  cv.addEventListener('touchstart', e => {
+    e.preventDefault();
+    if (state === 'play') touchMove(e.touches[0].clientX, e.touches[0].clientY);
+    else restartGame();
+  }, { passive: false });
+  cv.addEventListener('mousedown', e => {
+    if (state === 'play') touchMove(e.clientX, e.clientY);
+    else restartGame();
+  });
+
+  document.addEventListener('keydown', e => {
+    const k = KEYS[e.key];
+    if (k) { e.preventDefault(); if (state === 'play') move(k); }
+    if (e.key === 'r' || e.key === 'R') {
+      document.getElementById('msg').style.display = 'none';
+      state = 'play'; reset(true);
+    }
+  });
+
+  reset(true);
+  state = 'play';
+  showMsg('PIXEL FROGGER\nWeiche den Autos aus!\n3 Zielfelder oben besetzen');
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
